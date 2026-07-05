@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<!--
+  dashboard.html — IOT_merge (2026-07-05).
+
+  MERGE de las DOS mejores versiones:
+    · Base visual = dashboard rico de 3 paneles (de la auditoría, formato de las figuras Kaggle):
+        1) Score por flujo vs umbral, eje Y LOGARÍTMICO (normal azul / anomalía naranja / τ rojo).
+        2) Histograma de log10(score) normal vs anomalía, con τ anotado.
+        3) Throughput por cliente (pkts/s por src_ip, ventanas de 5 s) — atenuación del normal.
+    · Atribución por cliente = de V2: tabla "Por cliente (src_ip)" alimentada por /metrics/by_client.
+
+  Contrato SSE (de service_flask, V2 + IOT_merge): ts, score, threshold, anomaly, attack_family,
+  src_ip y pkts_per_s. `pkts_per_s` se añadió al evento en IOT_merge para el panel 3 (si faltara,
+  el panel 3 degrada con un aviso; los paneles 1-2 y la tabla funcionan igual).
+
+  Rendimiento en tiempo real: update('none') por evento, histograma cada 10 eventos, throughput en
+  setInterval de 1 s desacoplado del SSE, log podado a 300 filas, ventana deslizante de 800 puntos.
+-->
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>IoT AE-IDS — Monitor en vivo (IOT_merge)</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; background:#0f1420; color:#e6e6e6; }
+    h1 { font-size: 20px; } h3 { margin: 18px 0 6px; font-size: 14px; color:#aab; }
+    .stats { display:flex; gap:20px; margin:12px 0; flex-wrap:wrap; }
+    .card { background:#1a2030; padding:12px 16px; border-radius:8px; min-width:120px; }
+    .card .n { font-size:24px; font-weight:700; }
+    .card .lbl { font-size:11px; opacity:0.7; }
+    .anom { color:#ff5a5a; } .norm { color:#5aa0ff; }
+    .row { display:flex; gap:16px; flex-wrap:wrap; }
+    .panel { flex:1 1 460px; background:#131a28; border-radius:8px; padding:10px; }
+    #log { height:140px; overflow:auto; background:#11151f; padding:8px; border-radius:8px;
+           font-family: monospace; font-size:12px; }
+    .hint { font-size:11px; color:#778; }
+    table { border-collapse: collapse; margin-top: 10px; }
+    td, th { border: 1px solid #333; padding: 4px 10px; text-align: left; }
+  </style>
+</head>
+<body>
+  <h1>IoT AE-IDS — error de reconstrucción en tiempo real (IOT_merge)</h1>
+
+  <div class="stats">
+    <div class="card"><div class="lbl">flujos</div><div class="n" id="total">0</div></div>
+    <div class="card"><div class="lbl">anomalías</div><div class="n anom" id="anoms">0</div></div>
+    <div class="card"><div class="lbl">umbral τ</div><div class="n" id="tau">{{ threshold }}</div></div>
+    <div class="card"><div class="lbl">último score</div><div class="n" id="last">–</div></div>
+    <div class="card"><div class="lbl">% anómalo (últ. 100)</div><div class="n" id="rate">–</div></div>
+    <div class="card"><div class="lbl">clientes activos</div><div class="n" id="ncl">0</div></div>
+  </div>
+
+  <div class="row">
+    <div class="panel">
+      <h3>Score por flujo vs umbral — escala log (estilo figura del paper)</h3>
+      <canvas id="chartScore" height="110"></canvas>
+    </div>
+    <div class="panel">
+      <h3>Distribución de log10(score) — normal vs anomalía</h3>
+      <canvas id="chartHist" height="110"></canvas>
+    </div>
+  </div>
+  <div class="row">
+    <div class="panel">
+      <h3>Throughput por cliente (pkts/s, ventanas de 5 s) — atacante vs cliente normal</h3>
+      <canvas id="chartTput" height="90"></canvas>
+      <div class="hint" id="tputHint">Esperando eventos con src_ip/pkts_per_s…
+        (la atenuación del cliente normal durante el ataque se ve como caída de su serie)</div>
+    </div>
+  </div>
+
+  <h3>Por cliente (<code>src_ip</code>)</h3>
+  <table id="bycl">
+    <thead><tr><th>src_ip</th><th>eventos</th><th>anomalías</th><th>tasa</th><th>avg score</th></tr></thead>
+    <tbody></tbody>
+  </table>
+
+  <h3>Eventos (cola SSE)</h3>
+  <div id="log"></div>
+
+  <script>
+    const tau = Number("{{ threshold }}") || 0;
+    let total = 0, anoms = 0;
+    const maxPoints = 800;
+    const recent = [];
+    const AZUL = '#5aa0ff', NARANJA = '#ffa040', ROJO = '#ff5a5a';
+
+    // ---------- Panel 1: scatter con Y log ----------
+    let n = 0;
+    const chartScore = new Chart(document.getElementById('chartScore'), {
+      type: 'scatter',
+      data: { datasets: [
+        { label: 'normal',   data: [], backgroundColor: AZUL,    pointRadius: 2.5 },
+        { label: 'anomalía', data: [], backgroundColor: NARANJA, pointRadius: 2.5 },
+        { label: 'umbral τ', data: [], type: 'line', borderColor: ROJO, borderWidth: 1.6,
+          pointRadius: 0 }
+      ]},
+      options: { animation: false,
+        scales: {
+          x: { type: 'linear', title: { display: true, text: 'flujo #' }, ticks: { color:'#889' } },
+          y: { type: 'logarithmic', title: { display: true, text: 'RE (mse, escala log)' },
+               ticks: { color:'#889' } }
+        },
+        plugins: { legend: { labels: { color: '#ccc' } } } }
+    });
+
+    // ---------- Panel 2: histograma de log10(score) ----------
+    const NBINS = 36, HMIN = -1.5, HMAX = 5;
+    const centers = Array.from({length: NBINS},
+        (_, i) => (HMIN + (i + 0.5) * (HMAX - HMIN) / NBINS).toFixed(2));
+    const histN = new Array(NBINS).fill(0), histA = new Array(NBINS).fill(0);
+    const binOf = v => Math.max(0, Math.min(NBINS - 1,
+        Math.floor((Math.log10(Math.max(v, 1e-6)) - HMIN) / (HMAX - HMIN) * NBINS)));
+    const chartHist = new Chart(document.getElementById('chartHist'), {
+      type: 'bar',
+      data: { labels: centers, datasets: [
+        { label: 'normal',   data: histN, backgroundColor: AZUL + '99' },
+        { label: 'anomalía', data: histA, backgroundColor: NARANJA + '99' }
+      ]},
+      options: { animation: false,
+        scales: { x: { stacked: true, title: { display: true, text: 'log10(score)' },
+                       ticks: { color:'#889', maxTicksLimit: 8 } },
+                  y: { title: { display: true, text: 'flujos' }, ticks: { color:'#889' } } },
+        plugins: { legend: { labels: { color: '#ccc' } },
+                   title: { display: true, color: '#f88',
+                            text: 'τ = ' + tau.toFixed(3) +
+                                  '  (log10 τ = ' + Math.log10(Math.max(tau,1e-6)).toFixed(2) + ')' } } }
+    });
+
+    // ---------- Panel 3: throughput por cliente ----------
+    const WIN_S = 5, MAXW = 120;
+    const tput = new Map();
+    let tputDirty = false;
+    const chartTput = new Chart(document.getElementById('chartTput'), {
+      type: 'line',
+      data: { labels: [], datasets: [] },
+      options: { animation: false,
+        scales: { x: { ticks: { color:'#889', maxTicksLimit: 10 } },
+                  y: { type: 'logarithmic', title: { display: true, text: 'pkts/s (log)' },
+                       ticks: { color:'#889' } } },
+        plugins: { legend: { labels: { color: '#ccc' } } } }
+    });
+    // paleta por cliente (misma que V2: normal azul, atacante rojo, ESP32 verde)
+    const palette = { "10.42.0.1": AZUL, "10.42.0.50": ROJO, "10.42.0.98": "#5affa0" };
+    const PALETA_FALLBACK = [AZUL, NARANJA, '#5affa0', '#ff5a5a', '#c58aff', '#ffd75a'];
+    function colorFor(ip, i) { return palette[ip] || PALETA_FALLBACK[i % PALETA_FALLBACK.length]; }
+
+    function addTput(ev) {
+      if (!ev.src_ip || ev.pkts_per_s == null) return;
+      const w = Math.floor(ev.ts / WIN_S) * WIN_S;
+      if (!tput.has(ev.src_ip)) tput.set(ev.src_ip, new Map());
+      tput.get(ev.src_ip).set(w, (tput.get(ev.src_ip).get(w) || 0) + Number(ev.pkts_per_s));
+      tputDirty = true;
+      document.getElementById('tputHint').textContent =
+        'Serie por src_ip: durante el ataque la curva del atacante sube y la del cliente normal cae (atenuación).';
+    }
+    function redrawTput() {
+      if (!tputDirty) return; tputDirty = false;
+      const wins = [...new Set([...tput.values()].flatMap(m => [...m.keys()]))].sort().slice(-MAXW);
+      chartTput.data.labels = wins.map(w => new Date(w * 1000).toLocaleTimeString());
+      chartTput.data.datasets = [...tput.entries()].map(([ip, m], i) => ({
+        label: ip, data: wins.map(w => m.get(w) ?? null), borderColor: colorFor(ip, i),
+        pointRadius: 0, tension: .2, spanGaps: true }));
+      chartTput.update('none');
+    }
+    setInterval(redrawTput, 1000);
+
+    // ---------- SSE ----------
+    function push(ev) {
+      total++; if (ev.anomaly) anoms++;
+      recent.push(ev.anomaly ? 1 : 0); if (recent.length > 100) recent.shift();
+      document.getElementById('total').textContent = total;
+      document.getElementById('anoms').textContent = anoms;
+      document.getElementById('last').textContent = ev.score.toFixed(4);
+      document.getElementById('rate').textContent =
+        (100 * recent.reduce((a, b) => a + b, 0) / recent.length).toFixed(0) + '%';
+
+      // Panel 1
+      n++;
+      const ds = chartScore.data.datasets;
+      (ev.anomaly ? ds[1] : ds[0]).data.push({ x: n, y: Math.max(ev.score, 1e-6) });
+      ds[2].data.push({ x: n, y: Math.max(ev.threshold ?? tau, 1e-6) });
+      for (const d of ds) while (d.data.length > maxPoints) d.data.shift();
+      chartScore.options.scales.x.min = Math.max(0, n - maxPoints);
+      chartScore.update('none');
+
+      // Panel 2
+      (ev.anomaly ? histA : histN)[binOf(ev.score)]++;
+      if (total % 10 === 0) chartHist.update('none');
+
+      // Panel 3
+      addTput(ev);
+
+      // Log
+      const t = new Date(ev.ts * 1000).toLocaleTimeString();
+      const log = document.getElementById('log');
+      const cls = ev.anomaly ? 'anom' : 'norm';
+      const fam = ev.attack_family ? ` [${ev.attack_family}]` : '';
+      const ip  = ev.src_ip ? ` ${ev.src_ip}` : '';
+      log.insertAdjacentHTML('afterbegin',
+        `<div class="${cls}">${t}${ip} score=${ev.score.toFixed(4)} ` +
+        `${ev.anomaly ? 'ANOMALÍA' : 'normal'}${fam}</div>`);
+      while (log.childElementCount > 300) log.removeChild(log.lastChild);
+    }
+
+    // ---------- Tabla por cliente (V2: /metrics/by_client) ----------
+    async function refreshByClient() {
+      try {
+        const r = await fetch('/metrics/by_client');
+        const j = await r.json();
+        const tbody = document.querySelector('#bycl tbody');
+        tbody.innerHTML = '';
+        let ncl = 0;
+        for (const c of (j.by_src_ip || [])) {
+          ncl++;
+          const tr = document.createElement('tr');
+          tr.innerHTML = `<td>${c.src_ip}</td><td>${c.events}</td>`
+            + `<td>${c.anomalies}</td><td>${(c.anomaly_rate*100).toFixed(1)}%</td>`
+            + `<td>${c.avg_score.toFixed(3)}</td>`;
+          tbody.appendChild(tr);
+        }
+        document.getElementById('ncl').textContent = ncl;
+      } catch (e) { /* ignore */ }
+    }
+
+    const es = new EventSource('/stream');
+    es.onmessage = (e) => push(JSON.parse(e.data));
+    es.onerror = () => console.warn('SSE desconectado, reintentando…');
+
+    setInterval(refreshByClient, 2000);
+    refreshByClient();
+  </script>
+</body>
+</html>

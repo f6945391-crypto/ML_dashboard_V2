@@ -1,0 +1,14 @@
+# Dependencias de la LAPTOP DE EJECUCIÓN (Ubuntu). NO instalar en la Pavilion de diseño.
+# Instalar en la otra máquina con:  pip install -r requirements.txt
+#
+# Paquetes de sistema aparte (apt): tshark nmap hping3 apache2-utils
+#   sudo apt install tshark nmap hping3 apache2-utils
+
+torch>=2.0            # CPU es suficiente; la MX230 es opcional
+scikit-learn>=1.3
+numpy>=1.24
+pandas>=2.0
+scapy>=2.5            # captura y agregación de flujos
+flask>=3.0            # servicio /predict + SSE + dashboard
+requests>=2.31        # capture_agent (modo live) y test_predict.py hacen POST /predict
+# pyshark>=0.6        # alternativa a scapy si se prefiere tshark como backend (opcional)

@@ -1,0 +1,17 @@
+{
+  "metodo": "P99",
+  "valor": 1.8822954893112183,
+  "features": [
+    "src_port",
+    "dst_port",
+    "protocol",
+    "duration_ms",
+    "in_bytes",
+    "out_bytes",
+    "in_pkts",
+    "out_pkts",
+    "tcp_flags",
+    "pkts_per_s",
+    "bytes_per_pkt"
+  ]
+}

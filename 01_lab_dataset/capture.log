@@ -1,0 +1,1 @@
+14:22:18 ARRANCA captura: modo=live iface=wlo1 filtro='host 10.42.0.98' dur=Nones ESP32_IP=10.42.0.98 DB=/home/franc0/Sync/ML/research_attack/windows_work_space/new_content/iot_V2/01_lab_dataset/traffic.db log=/home/franc0/Sync/ML/research_attack/windows_work_space/new_content/iot_V2/01_lab_dataset/capture.log timeout_flow=12.0s

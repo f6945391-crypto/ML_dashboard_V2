@@ -1,0 +1,330 @@
+Sé cómo levantar un AP en la propia computadora (Ubuntu como punto de acceso, no el hotspot del celular) — de hecho las IPs `10.42.0.1/10.42.0.50` que aparecen en el análisis de throughput son justamente el rango por defecto del modo *shared* de NetworkManager, lo que confirma que el ESP32 se conecta al hotspot de la laptop. Así que continúo.Manual para un Ubuntu nuevo, incluyendo el AP en la propia laptop. No cambio nada del proyecto.
+
+**1. Dependencias del sistema (apt)**
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-pip python3-venv git sqlite3 \
+                    tshark nmap hping3 apache2-utils \
+                    network-manager libpcap-dev
+```
+Durante `tshark` di "sí" a captura sin root; luego habilita tu usuario y da capacidades a Python para sniff sin sudo:
+```bash
+sudo usermod -aG wireshark $USER          # cerrar sesión y volver a entrar
+sudo setcap cap_net_raw,cap_net_admin=eip $(readlink -f $(which python3))
+```
+
+**2. Dependencias Python (entorno aislado)**
+
+```bash
+cd iot-ae-ids
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt      # torch(CPU), scikit-learn, numpy, pandas, scapy, flask, requests
+```
+
+**3. La laptop como Access Point (no el hotspot del celular)**
+
+El ESP32 debe conectarse al WiFi que emite la propia laptop, así todo su tráfico pasa por la interfaz local y el sniff pasivo es directo. Con NetworkManager (modo *shared* → subred `10.42.0.0/24`, laptop = `10.42.0.1`):
+
+```bash
+nmcli device wifi hotspot ifname wlan0 ssid iot-lab password "claveLab123"
+nmcli connection modify Hotspot ipv4.method shared     # DHCP/NAT lo da NetworkManager
+```
+Verifica la interfaz y el rango:
+```bash
+nmcli device status          # wlan0 debe quedar 'connected' con la conexión Hotspot
+ip addr show wlan0           # debe mostrar 10.42.0.1/24
+```
+El ESP32 recibirá una IP `10.42.0.x`. Anota esa IP y ponla en `config.py` → `ESP32_IP`, y `CAPTURE_IFACE="wlan0"`. (Alternativa a nmcli: `hostapd` + `dnsmasq`, pero para este PoC el hotspot de NetworkManager basta y es reproducible.)
+
+Comprobaciones útiles: `iw dev wlan0 info` (que la tarjeta soporte modo AP) y `nmcli -g WIFI g` (que el WiFi esté encendido). Si `wlan0` no aparece, tu chip WiFi puede no soportar modo AP y necesitarías un adaptador USB que sí lo haga.
+
+**4. En adelante, el flujo normal del proyecto**
+
+```bash
+sqlite3 01_lab_dataset/traffic.db < 01_lab_dataset/db_schema.sql
+# capa 1: capturar benigno + ataques, etiquetar, exportar CSV
+# capa 3: python 03_realtime_ae/train_ae.py ; python 03_realtime_ae/evaluate_ae.py
+# demo:   python 03_realtime_ae/service_flask.py  +  capture_agent.py --mode live  → http://127.0.0.1:8080
+# figura: python 04_analysis/throughput_figure.py --db 01_lab_dataset/traffic.db --win 5
+```
+
+Notas para máquina nueva: si `torch` tarda o falla, fuerza la rueda CPU con `pip install torch --index-url https://download.pytorch.org/whl/cpu`; los ataques (`hping3`, `nmap`) requieren `sudo`; y como los `.py` de la copia `iot-ae-ids/` tienen cuerpos `TODO`, la implementación ejecutable es la de tu `iot_V2`.
+
+k_space/new_content/iot-ae-ids_V3$  sudo usermod -aG wireshark $USER          # cerrar sesión y volver a entrar
+sudo setcap cap_net_raw,cap_net_admin=eip $(readlink -f $(which python3))
+```
+usermod: group 'wireshark' does not exist
+> 
+----
+
+sudo apt install -y wireshark-common
+sudo usermod -aG wireshark $USER
+sudo setcap cap_net_raw,cap_net_admin=eip $(readlink -f $(which python3))
+
+# 1. Levantar el AP en la laptop
+nmcli device wifi hotspot ifname wlo1 ssid iot-lab password "claveLab123"
+# (NetworkManager aplica ipv4.method=shared + DHCP 10.42.0.0/24 automáticamente)
+
+# 2. Verificar el lado AP (3 vistas: NM / kernel / driver)
+nmcli device status
+ip addr show wlo1 | grep "inet "
+iw dev wlo1 info | head -8
+
+# 3. Esperar a que el ESP32 se asocie (~15-30 s)
+sleep 30
+
+# 4. Verificar el lado ESP32
+curl --noproxy '*' -s -m 4 http://10.42.0.98/status
+# (el proxy HTTP de la laptop puede interceptar; --noproxy '*' lo desactiva)respe
+---
+==================================================================
+COMPROBANTE DE CONEXIÓN — AP (laptop) + ESP32
+Fecha: 2026-07-05
+==================================================================
+
+==================================================================
+LADO AP (laptop, wlo1)
+==================================================================
+[nmcli device status]
+DEVICE           TYPE      STATE                   CONNECTION         
+wlo1             wifi      connected               Hotspot            
+enx00e04c6826b1  ethernet  connected               Wired connection 1 
+lo               loopback  connected (externally)  lo                 
+
+[ip addr show wlo1]
+    inet 10.42.0.1/24 brd 10.42.0.255 scope global noprefixroute wlo1
+
+[iw dev wlo1 info]
+    ssid iot-lab
+    type AP
+    channel 1 (2412 MHz)
+
+==================================================================
+LADO ESP32 (10.42.0.98)
+==================================================================
+[curl http://10.42.0.98/status]
+{
+  "wifi_conectado": true,
+  "ssid": "iot-lab",        ← OK, coincide con el AP
+  "ip_address": "10.42.0.98", ← OK, IP del DHCP del AP (rango 10.42.0.x)
+  "canal": 1,               ← OK, coincide con el canal del AP
+  "rssi_dbm": -48,          ← OK, buena señal
+  "uptime": "00:00:10",     ← recién asociado
+  "recursos_activos": ["/info", "/status", "/wot"]
+}
+
+==================================================================
+VEREDICTO: AP activo + ESP32 asociado ✅
+==================================================================
+
+---
+export no_proxy="127.0.0.1,localhost,10.42.0.0/24"
+   export NO_PROXY="127.0.0.1,localhost,10.42.0.0/24"
+
+---
+Detallado, corriendo todo desde `iot-ae-ids/` con el venv activado y el `no_proxy` exportado:
+
+**0. Crear la BD (una vez)**
+```bash
+sqlite3 01_lab_dataset/traffic.db < 01_lab_dataset/db_schema.sql
+```
+
+**Capa 1 — construir el dataset** (necesita el ESP32 asociado y `config.py` ya apuntando a `10.42.0.98`/`wlo1`)
+
+```bash
+# 1a. Tráfico BENIGNO: en una terminal captura, en otra genera carga normal
+sudo -E python3 01_lab_dataset/capture_agent.py --mode collect --duration 300   # terminal A
+python3 01_lab_dataset/generate_normal.py                                        # terminal B
+# 1b. Tráfico de ATAQUE: captura corriendo + lanzar ataques (registra ventanas)
+sudo -E python 01_lab_dataset/capture_agent.py --mode collect --duration 300   # terminal A
+python 01_lab_dataset/simulate_attacks.py                                        # terminal B (usa hping3/nmap/ab)
+# 1c. Etiquetar por ventanas y exportar los CSV
+python3 01_lab_dataset/label_flows.py
+python3 01_lab_dataset/export_dataset.py   # → dataset_normal.csv + dataset_test.csv
+```
+(`sudo -E` conserva tu `no_proxy` y el venv al capturar con privilegios.)
+
+**Capa 3 — entrenar y evaluar**
+```bash
+python3 03_realtime_ae/train_ae.py       # entrena solo con normal → artifacts/{modelo.pt, scaler.pkl, umbral.json}
+python3 03_realtime_ae/evaluate_ae.py    # AUC-ROC + recall por familia → evaluate_report.json
+```
+
+**Demo en vivo** (dos terminales)
+```bash
+python 03_realtime_ae/service_flask.py                         # terminal A: deja el servicio corriendo
+sudo -E python 01_lab_dataset/capture_agent.py --mode live     # terminal B: captura y POSTea a /predict
+```
+Abre `http://127.0.0.1:8080` → verás los tres paneles (score log, histograma, throughput).
+
+**Figura del informe** (después de tener datos en `traffic.db`)
+```bash
+python 04_analysis/throughput_figure.py --db 01_lab_dataset/traffic.db --win 5   # → 04_analysis/throughput_clientes.png
+```
+
+Orden obligatorio: 0 → capa 1 → capa 3 → demo/figura. Sin `dataset_normal.csv` no hay entrenamiento; sin `artifacts/` no arranca el servicio. Ojo: los nombres exactos de flags de `generate_normal.py` y `simulate_attacks.py` dependen de tu implementación en `iot_V2` — si difieren, corre cada script con `--help`.
+
+---
+# 1a. Tráfico BENIGNO: en una terminal captura, en otra genera carga normal
+sudo -E python 01_lab_dataset/capture_agent.py --mode collect --duration 300   # terminal A
+python 01_lab_dataset/generate_normal.py                                        # terminal B
+# 1b. Tráfico de ATAQUE: captura corriendo + lanzar ataques (registra ventanas)
+sudo -E python 01_lab_dataset/capture_agent.py --mode collect --duration 300   # terminal A
+python 01_lab_dataset/simulate_attacks.py                                        # terminal B (usa hping3/nmap/ab)
+# 1c. Etiquetar por ventanas y exportar los CSV
+python 01_lab_dataset/label_flows.py
+python 01_lab_dataset/export_dataset.py   # → dataset_normal.csv + dataset_test.csv
+sudo: preserving the entire environment is not supported, '-E' is ignored
+sudo: 'python': command not found
+Command 'python' not found, did you mean:
+  command 'python3' from deb python3
+  command 'python' from deb python-is-python3
+sudo: preserving the entire environment is not supported, '-E' is ignored
+sudo: 'python': command not found
+Command 'python' not found, did you mean:
+  command 'python3' from deb python3
+  command 'python' from deb python-is-python3
+Command 'python' not found, did you mean:
+  command 'python3' from deb python3
+  command 'python' from deb python-is-python3
+Command 'python' not found, did you mean:
+  command 'python3' from deb python3
+  command 'python' from deb python-is-python3
+
+---
+Flujo completo, de cero a la figura. Todo desde `iot-ae-ids/` con el venv activado. Asumo que el AP ya está levantado y el ESP32 asociado (`10.42.0.98`).
+
+**Paso 0 — preparación de la máquina (una sola vez)**
+```bash
+sudo apt install -y python-is-python3 sqlite3 tshark nmap hping3 apache2-utils wireshark-common
+source .venv/bin/activate
+pip install -r requirements.txt
+# permisos de captura sin sudo (sobre el python del venv):
+sudo setcap cap_net_raw,cap_net_admin=eip $(readlink -f $(which python3))
+# config.py debe tener:  ESP32_IP="10.42.0.98"  y  CAPTURE_IFACE="wlo1"
+```
+
+**Paso 1 — variables de entorno (en CADA terminal que uses)**
+```bash
+cd iot-ae-ids && source .venv/bin/activate
+export no_proxy="127.0.0.1,localhost,10.42.0.0/24"
+export NO_PROXY="127.0.0.1,localhost,10.42.0.0/24"
+```
+
+**Paso 2 — crear la base de datos (una vez)**
+```bash
+sqlite3 01_lab_dataset/traffic.db < 01_lab_dataset/db_schema.sql
+```
+
+**Paso 3 — capturar tráfico BENIGNO** (dos terminales, ambas con Paso 1)
+```bash
+# Terminal A (captura):
+python 01_lab_dataset/capture_agent.py --mode collect --duration 300
+# Terminal B (genera carga normal contra el ESP32):
+python 01_lab_dataset/generate_normal.py
+```
+
+**Paso 4 — capturar tráfico de ATAQUE** (dos terminales)
+```bash
+# Terminal A (captura otra vez):
+python 01_lab_dataset/capture_agent.py --mode collect --duration 300
+# Terminal B (lanza los ataques y registra ventanas):
+python 01_lab_dataset/simulate_attacks.py
+```
+
+**Paso 5 — etiquetar y exportar el dataset**
+```bash
+python 01_lab_dataset/label_flows.py
+python 01_lab_dataset/export_dataset.py   # → dataset_normal.csv + dataset_test.csv
+```
+
+**Paso 6 — entrenar y evaluar el AE**
+```bash
+python 03_realtime_ae/train_ae.py       # → artifacts/{modelo.pt, scaler.pkl, umbral.json}
+python 03_realtime_ae/evaluate_ae.py    # → evaluate_report.json (AUC-ROC + recall por familia)
+```
+
+**Paso 7 — demo en vivo** (dos terminales)
+```bash
+# Terminal A (servicio + dashboard):
+python 03_realtime_ae/service_flask.py
+# Terminal B (captura y POSTea a /predict):
+python 01_lab_dataset/capture_agent.py --mode live
+```
+Abre `http://127.0.0.1:8080`. Para ver la atenuación de throughput, lanza `simulate_attacks.py` en una tercera terminal mientras el dashboard corre.
+
+**Paso 8 — figura para el informe**
+```bash
+python 04_analysis/throughput_figure.py --db 01_lab_dataset/traffic.db --win 5   # → 04_analysis/throughput_clientes.png
+```
+
+Si `capture_agent` da "Operation not permitted", el setcap no quedó en el python del venv → corre ese comando con `sudo env "PATH=$PATH" no_proxy="$no_proxy" python 01_lab_dataset/capture_agent.py ...`. Y antes de cada script nuevo, `--help` te confirma los flags reales de tu `iot_V2`. 
+
+
+--------
+grep -rn "NotImplementedError" iot-ae-ids_V3/ | sort
+
+----------------
+Dos cosas claras en las capturas:
+
+1. **El grep falló solo por la ruta.** Ya estás *dentro* de `iot-ae-ids_V3`, así que la carpeta no está adentro. Corre con `.`:
+   ```bash
+   grep -rn "NotImplementedError" . | sort
+   ```
+
+2. **Confirmado el diagnóstico:** los scripts son esqueletos. `simulate_attacks.py`, `label_flows.py`, `export_dataset.py` lanzan `NotImplementedError`, y `capture_agent` corre pero captura 0 flujos (`flujos pendientes cerrados: 0` + el `WARNING` del socket L2). O sea: los `TODO` nunca se implementaron. Por eso no hay dataset.
+
+Para implementarte los `TODO` de una vez y no ir comando por comando, necesito **leer los `.py` reales de V3**. La forma directa: esa carpeta ya está en `~/Sync/ML/...`, así que súbela/conéctala al proyecto. Corre esto y pégame las dos salidas:
+
+```bash
+grep -rn "NotImplementedError" . | sort
+which hping3 nmap ab
+```
+
+Y para que yo pueda leer el código, comprime la carpeta y súbela aquí:
+```bash
+cd .. && zip -r iot-ae-ids_V3.zip iot-ae-ids_V3 -x '*/__pycache__/*' '*/.venv/*'
+```
+Sube ese `.zip` (o conecta la carpeta `iot-ae-ids_V3` como carpeta del proyecto). Con eso implemento `flow_aggregator`, `capture_agent`, `simulate_attacks`, `label_flows`, `export_dataset`, `train_ae`, `evaluate_ae` y `service_flask` en una sola pasada, respetando el contrato de `config.py` y sin tocar SSID/clave. ¿Lo subes?
+
+----------------
+Dos cosas claras en las capturas:
+
+1. **El grep falló solo por la ruta.** Ya estás *dentro* de `iot-ae-ids_V3`, así que la carpeta no está adentro. Corre con `.`:
+   ```bash
+   grep -rn "NotImplementedError" . | sort
+   ```
+
+2. **Confirmado el diagnóstico:** los scripts son esqueletos. `simulate_attacks.py`, `label_flows.py`, `export_dataset.py` lanzan `NotImplementedError`, y `capture_agent` corre pero captura 0 flujos (`flujos pendientes cerrados: 0` + el `WARNING` del socket L2). O sea: los `TODO` nunca se implementaron. Por eso no hay dataset.
+
+Para implementarte los `TODO` de una vez y no ir comando por comando, necesito **leer los `.py` reales de V3**. La forma directa: esa carpeta ya está en `~/Sync/ML/...`, así que súbela/conéctala al proyecto. Corre esto y pégame las dos salidas:
+
+```bash
+grep -rn "NotImplementedError" . | sort
+which hping3 nmap ab
+```
+
+Y para que yo pueda leer el código, comprime la carpeta y súbela aquí:
+```bash
+cd .. && zip -r iot-ae-ids_V3.zip iot-ae-ids_V3 -x '*/__pycache__/*' '*/.venv/*'
+```
+Sube ese `.zip` (o conecta la carpeta `iot-ae-ids_V3` como carpeta del proyecto). Con eso implemento `flow_aggregator`, `capture_agent`, `simulate_attacks`, `label_flows`, `export_dataset`, `train_ae`, `evaluate_ae` y `service_flask` en una sola pasada, respetando el contrato de `config.py` y sin tocar SSID/clave. ¿Lo subes?
+
+
+
+echo "# ML_proyect_visual" >> README.md
+git init
+git add .
+git commit -m "first commit"
+git branch -M main
+git remote add origin https://github.com/f6945391-crypto/ML_proyect_visual.git
+git push -u origin main
+
+
+
+----------s
+
+
+git clone https://github.com/f6945391-crypto/ML_proyect_visual
+cd ML_scanner
